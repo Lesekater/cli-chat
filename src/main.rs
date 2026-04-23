@@ -83,13 +83,9 @@ async fn main() -> io::Result<()> {
         .unwrap_or(DEFAULT_LISTEN_ADDR);
     let send_addr = args
         .send_address
-        .clone()
         .unwrap_or_else(|| DEFAULT_SEND_ADDR.to_string());
 
-    let socket = Arc::new(
-        UdpSocket::bind(listen_addr.parse::<SocketAddr>().unwrap())
-            .await?,
-    );
+    let socket = Arc::new(UdpSocket::bind(listen_addr.parse::<SocketAddr>().unwrap()).await?);
 
     let (cipher, nonce) = setup_cipher();
 
@@ -97,6 +93,7 @@ async fn main() -> io::Result<()> {
     let recv_socket = socket.clone();
     let recv_cipher = cipher.clone();
     let recv_nonce = nonce.clone();
+
     tokio::spawn(async move {
         run_receiver(recv_socket, recv_cipher, recv_nonce).await;
     });
