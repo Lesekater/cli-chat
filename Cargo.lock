@@ -364,6 +364,7 @@ dependencies = [
  "rand",
  "serde",
  "tokio",
+ "typenum",
 ]
 
 [[package]]
