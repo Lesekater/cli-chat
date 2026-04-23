@@ -2,15 +2,20 @@ use clap::Parser;
 use std::io::{self, stdin, stdout, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use aes_gcm::{Aes256Gcm, Key, Nonce, KeyInit};
 use aes_gcm::aead::Aead;
 use typenum::U12;
 use tokio::net::UdpSocket;
+use tokio::time::timeout;
+use local_ip_address::local_ip;
+use core::net::Ipv4Addr;
 
 const BUFFER_SIZE: usize = 1024;
 const KEY: &str = "testkey123456";
-const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:4242";
 const DEFAULT_SEND_ADDR: &str = "127.0.0.1:4242";
+const DEFAULT_PORT: u16 = 4242;
+const DISCOVERY_TIMEOUT: Duration = Duration::from_millis(300);
 
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
@@ -19,9 +24,9 @@ struct Args {
     #[arg(value_name = "ADDRESS")]
     send_address: Option<String>,
 
-    /// Address to listen on
+    /// Port to listen on (default: 4242)
     #[clap(short, long)]
-    listen_address: Option<String>,
+    listen_port: Option<u16>,
 }
 
 fn setup_cipher() -> (Aes256Gcm, Nonce<U12>) {
@@ -41,6 +46,15 @@ async fn run_receiver(socket: Arc<UdpSocket>, cipher: Aes256Gcm, nonce: Nonce<U1
     loop {
         if let Ok((len, _addr)) = socket.recv_from(&mut buf).await {
             let message = buf[..len].to_vec();
+
+            if message == b"connected" {
+                println!("someone connected");
+
+                // reply to confirm connection
+                let _ = socket.send_to(b"connected", _addr).await;
+                
+                continue;
+            }
 
             match cipher.decrypt(&nonce, message.as_ref()) {
                 Ok(data) => println!("{}", String::from_utf8_lossy(&data)),
@@ -73,17 +87,76 @@ async fn run_sender(
     }
 }
 
+async fn find_partner(port: u16) -> Option<String> {
+    let ip = local_ip();
+
+    let ip = match ip {
+        Ok(ip) => ip,
+        Err(_) => {
+            eprintln!("Failed to get local IP address");
+            return None;
+        }
+    };
+
+    // find partner on the same network
+    let subnet = if ip.is_ipv4() { 
+        let ipv4:Ipv4Addr = ip.to_string().parse().unwrap();
+        vec![ipv4.octets()[0], ipv4.octets()[1], ipv4.octets()[2]]
+    } else {
+        eprintln!("IPv6 is not supported");
+        return None;
+    };
+
+    let base_ip = format!("{}.{}.{}", subnet[0], subnet[1], subnet[2]);
+
+    for i in 0..=254 {
+        let candidate = format!("{}.{}:{}", base_ip, i, port);
+        if candidate == ip.to_string() {
+            continue;
+        }
+        
+        // println!("Checking for partner at {}", candidate);
+
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        if let Ok(_) = socket.send_to(b"connected", &candidate).await {
+            println!("Found partner at {}", candidate);
+            
+            // check for response
+            let mut buf = [0u8; BUFFER_SIZE];
+            if let Ok(Ok((len, _addr))) = timeout(DISCOVERY_TIMEOUT, socket.recv_from(&mut buf)).await {
+                let message = buf[..len].to_vec();
+                if message == b"connected" {
+                    println!("Partner at {} is active", candidate);
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    None
+}
+
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let args = Args::parse();
 
-    let listen_addr = args
-        .listen_address
-        .as_deref()
-        .unwrap_or(DEFAULT_LISTEN_ADDR);
-    let send_addr = args
-        .send_address
-        .unwrap_or_else(|| DEFAULT_SEND_ADDR.to_string());
+    let listen_port = args
+        .listen_port
+        .unwrap_or(DEFAULT_PORT);
+    let listen_addr = format!("0.0.0.0:{}", listen_port);
+    let mut send_addr = match args.send_address.clone() {
+        Some(addr) => addr,
+        None => DEFAULT_SEND_ADDR.to_string(),
+    };
+    
+    // find partner if send address is not provided
+    if args.send_address.is_none() {
+        let port = send_addr.split(':').last().unwrap_or("4242").parse::<u16>().unwrap_or(4242);
+        send_addr = find_partner(port).await.unwrap_or(send_addr);
+    }
+
+    println!("Listening on: {}", listen_addr);
+    println!("Sending to: {}", send_addr);
 
     let socket = Arc::new(UdpSocket::bind(listen_addr.parse::<SocketAddr>().unwrap()).await?);
 
