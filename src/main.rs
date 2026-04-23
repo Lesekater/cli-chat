@@ -8,8 +8,6 @@ use aes_gcm::aead::Aead;
 use typenum::U12;
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
-use local_ip_address::local_ip;
-use core::net::Ipv4Addr;
 
 const BUFFER_SIZE: usize = 1024;
 const KEY: &str = "testkey123456";
@@ -32,8 +30,12 @@ struct Args {
 fn setup_cipher() -> (Aes256Gcm, Nonce<U12>) {
     let mut key = KEY.as_bytes().to_vec();
     key.resize(32, 0);
-
-    let nonce_bytes = vec![0u8; 12];
+    
+    // load current date as nonce (YYYYMMDD)
+    let now = chrono::Utc::now();
+    let nonce_bytes = now.format("%Y%m%d").to_string().into_bytes();
+    let mut nonce_bytes = nonce_bytes;
+    nonce_bytes.resize(12, 0);
     let nonce = Nonce::<U12>::clone_from_slice(&nonce_bytes);
 
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
@@ -88,47 +90,33 @@ async fn run_sender(
 }
 
 async fn find_partner(port: u16) -> Option<String> {
-    let ip = local_ip();
-
-    let ip = match ip {
-        Ok(ip) => ip,
-        Err(_) => {
-            eprintln!("Failed to get local IP address");
+    let socket = match UdpSocket::bind("0.0.0.0:0").await {
+        Ok(socket) => socket,
+        Err(err) => {
+            eprintln!("Failed to bind discovery socket: {}", err);
             return None;
         }
     };
 
-    // find partner on the same network
-    let subnet = if ip.is_ipv4() { 
-        let ipv4:Ipv4Addr = ip.to_string().parse().unwrap();
-        vec![ipv4.octets()[0], ipv4.octets()[1], ipv4.octets()[2]]
-    } else {
-        eprintln!("IPv6 is not supported");
+    if let Err(err) = socket.set_broadcast(true) {
+        eprintln!("Failed to enable broadcast on discovery socket: {}", err);
         return None;
-    };
+    }
 
-    let base_ip = format!("{}.{}.{}", subnet[0], subnet[1], subnet[2]);
+    let broadcast_addr = format!("255.255.255.255:{}", port);
+    let mut buf = [0u8; BUFFER_SIZE];
 
-    for i in 0..=254 {
-        let candidate = format!("{}.{}:{}", base_ip, i, port);
-        if candidate == ip.to_string() {
+    // Try a few times to increase the chance of finding peers quickly.
+    for _ in 0..3 {
+        if let Err(err) = socket.send_to(b"connected", &broadcast_addr).await {
+            eprintln!("Failed to send discovery broadcast: {}", err);
             continue;
         }
-        
-        // println!("Checking for partner at {}", candidate);
 
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        if let Ok(_) = socket.send_to(b"connected", &candidate).await {
-            println!("Found partner at {}", candidate);
-            
-            // check for response
-            let mut buf = [0u8; BUFFER_SIZE];
-            if let Ok(Ok((len, _addr))) = timeout(DISCOVERY_TIMEOUT, socket.recv_from(&mut buf)).await {
-                let message = buf[..len].to_vec();
-                if message == b"connected" {
-                    println!("Partner at {} is active", candidate);
-                    return Some(candidate);
-                }
+        if let Ok(Ok((len, addr))) = timeout(DISCOVERY_TIMEOUT, socket.recv_from(&mut buf)).await {
+            if &buf[..len] == b"connected" {
+                println!("Partner found at {}", addr);
+                return Some(addr.to_string());
             }
         }
     }
