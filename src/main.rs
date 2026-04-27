@@ -102,17 +102,9 @@ async fn run_sender(
     }
 }
 
-async fn find_partner(port: u16) -> Option<String> {
-    let socket = match UdpSocket::bind("0.0.0.0:0").await {
-        Ok(socket) => socket,
-        Err(err) => {
-            eprintln!("Failed to bind discovery socket: {}", err);
-            return None;
-        }
-    };
-
+async fn find_partner(socket: &UdpSocket, port: u16) -> Option<String> {
     if let Err(err) = socket.set_broadcast(true) {
-        eprintln!("Failed to enable broadcast on discovery socket: {}", err);
+        eprintln!("Failed to enable broadcast: {}", err);
         return None;
     }
 
@@ -129,11 +121,14 @@ async fn find_partner(port: u16) -> Option<String> {
         if let Ok(Ok((len, addr))) = timeout(DISCOVERY_TIMEOUT, socket.recv_from(&mut buf)).await {
             if &buf[..len] == b"connected" {
                 println!("Partner found at {}", addr);
+                
+                let _ = socket.set_broadcast(false);
                 return Some(addr.to_string());
             }
         }
     }
 
+    let _ = socket.set_broadcast(false);
     None
 }
 
@@ -149,18 +144,17 @@ async fn main() -> io::Result<()> {
         Some(addr) => addr,
         None => DEFAULT_SEND_ADDR.to_string(),
     };
+
+    let socket = Arc::new(UdpSocket::bind(listen_addr.parse::<SocketAddr>().unwrap()).await?);
     
     // find partner if send address is not provided
     if args.send_address.is_none() {
         let port = send_addr.split(':').last().unwrap_or("4242").parse::<u16>().unwrap_or(4242);
-        send_addr = find_partner(port).await.unwrap_or(send_addr);
+        send_addr = find_partner(&socket, port).await.unwrap_or(send_addr);
     }
 
     println!("Listening on: {}", listen_addr);
     println!("Sending to: {}", send_addr);
-
-    let socket = Arc::new(UdpSocket::bind(listen_addr.parse::<SocketAddr>().unwrap()).await?);
-    let partner_addr = Arc::new(RwLock::new(send_addr.clone()));
 
     let (cipher, nonce) = setup_cipher();
 
@@ -168,6 +162,7 @@ async fn main() -> io::Result<()> {
     let recv_socket = socket.clone();
     let recv_cipher = cipher.clone();
     let recv_nonce = nonce.clone();
+    let partner_addr = Arc::new(RwLock::new(send_addr.clone()));
     let recv_partner_addr = partner_addr.clone();
 
     tokio::spawn(async move {
