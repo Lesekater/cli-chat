@@ -52,20 +52,20 @@ async fn run_receiver(
     let mut buf = [0u8; BUFFER_SIZE];
 
     loop {
-        if let Ok((len, _addr)) = socket.recv_from(&mut buf).await {
+        if let Ok((len, addr)) = socket.recv_from(&mut buf).await {
             let message = buf[..len].to_vec();
 
             if message == b"connected" {
                 println!("someone connected");
-                println!("changing partner address to {}", _addr);
+                println!("changing partner address to {}", addr);
 
                 {
                     let mut current_partner = partner_addr.write().await;
-                    *current_partner = _addr.to_string();
+                    *current_partner = addr.to_string();
                 }
 
                 // reply to confirm connection
-                let _ = socket.send_to(b"connected", _addr).await;
+                let _ = socket.send_to(b"connected", addr).await;
                 
                 continue;
             }
