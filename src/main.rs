@@ -7,6 +7,7 @@ use aes_gcm::{Aes256Gcm, Key, Nonce, KeyInit};
 use aes_gcm::aead::Aead;
 use typenum::U12;
 use tokio::net::UdpSocket;
+use tokio::sync::RwLock;
 use tokio::time::timeout;
 
 const BUFFER_SIZE: usize = 1024;
@@ -42,7 +43,12 @@ fn setup_cipher() -> (Aes256Gcm, Nonce<U12>) {
     (cipher, nonce)
 }
 
-async fn run_receiver(socket: Arc<UdpSocket>, cipher: Aes256Gcm, nonce: Nonce<U12>) {
+async fn run_receiver(
+    socket: Arc<UdpSocket>,
+    cipher: Aes256Gcm,
+    nonce: Nonce<U12>,
+    partner_addr: Arc<RwLock<String>>,
+) {
     let mut buf = [0u8; BUFFER_SIZE];
 
     loop {
@@ -51,6 +57,12 @@ async fn run_receiver(socket: Arc<UdpSocket>, cipher: Aes256Gcm, nonce: Nonce<U1
 
             if message == b"connected" {
                 println!("someone connected");
+                println!("changing partner address to {}", _addr);
+
+                {
+                    let mut current_partner = partner_addr.write().await;
+                    *current_partner = _addr.to_string();
+                }
 
                 // reply to confirm connection
                 let _ = socket.send_to(b"connected", _addr).await;
@@ -70,7 +82,7 @@ async fn run_sender(
     socket: Arc<UdpSocket>,
     cipher: Aes256Gcm,
     nonce: Nonce<U12>,
-    send_address: String,
+    partner_addr: Arc<RwLock<String>>,
 ) -> io::Result<()> {
     loop {
         let mut input = String::new();
@@ -84,6 +96,7 @@ async fn run_sender(
         }
 
         if let Ok(encrypted) = cipher.encrypt(&nonce, input.as_bytes()) {
+            let send_address = partner_addr.read().await.clone();
             let _ = socket.send_to(&encrypted, &send_address).await;
         }
     }
@@ -147,6 +160,7 @@ async fn main() -> io::Result<()> {
     println!("Sending to: {}", send_addr);
 
     let socket = Arc::new(UdpSocket::bind(listen_addr.parse::<SocketAddr>().unwrap()).await?);
+    let partner_addr = Arc::new(RwLock::new(send_addr.clone()));
 
     let (cipher, nonce) = setup_cipher();
 
@@ -154,12 +168,13 @@ async fn main() -> io::Result<()> {
     let recv_socket = socket.clone();
     let recv_cipher = cipher.clone();
     let recv_nonce = nonce.clone();
+    let recv_partner_addr = partner_addr.clone();
 
     tokio::spawn(async move {
-        run_receiver(recv_socket, recv_cipher, recv_nonce).await;
+        run_receiver(recv_socket, recv_cipher, recv_nonce, recv_partner_addr).await;
     });
 
     // Run sender in main task
     let send_cipher = cipher.clone();
-    run_sender(socket, send_cipher, nonce, send_addr).await
+    run_sender(socket, send_cipher, nonce, partner_addr).await
 }
